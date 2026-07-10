@@ -1,0 +1,4 @@
+- import_playbook: common/settings.yaml
+- import_playbook: common/deployable.yaml
+- import_playbook: docker/docker-engine.yaml
+- import_playbook: wireguard/node.yaml

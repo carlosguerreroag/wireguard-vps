@@ -1,0 +1,59 @@
+---
+- name: Setup Docker-Engine 
+  hosts: ec2-nodes
+  become: true
+  vars_files: 
+    - /etc/ansible/group_vars/all/vault.yaml
+  vars:
+    ansible_become_pass: "{{ security.ec2.admin_pw_unhashed }}"
+  tasks:
+    - name: Install essential packages for Docker
+      apt:
+        name:
+          - ca-certificates
+          - gnupg
+          - curl
+          - vim
+          - ufw
+        state: present
+
+    - name: Install apt keyrings and Docker sources
+      shell: | 
+        docker_check="$(which docker)"
+        if [ -f "$docker_check" ]; then
+          echo "[!] Docker already installed on $docker_check"
+        else
+          install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+          chmod a+r /etc/apt/keyrings/docker.gpg
+          echo \
+            "deb [arch="$(dpkg --print-architecture)" signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+            "$(. /etc/os-release && echo "$VERSION_CODENAME")" stable" | \
+            tee /etc/apt/sources.list.d/docker.list > /dev/null
+        fi
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+
+    - name: Install Docker packages
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+
+    - name: Add deploy user to Docker group
+      user:
+        name: deploy
+        groups: docker
+        append: yes
+
+    - name: Start and enable Docker daemon
+      systemd:
+        name: docker
+        state: started
+        enabled: yes

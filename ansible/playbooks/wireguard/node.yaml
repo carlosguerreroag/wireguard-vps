@@ -1,0 +1,146 @@
+- name: Deploy Docker Compose stack
+  hosts: ec2-nodes
+  gather_facts: true 
+  become: true 
+  vars_files: 
+    - /etc/ansible/group_vars/all/vault.yaml
+  vars:
+    ansible_become_pass: "{{ security.ec2.admin_pw_unhashed }}"
+    compose_src_dir: "{{ playbook_dir }}/../../../docker/docker-compose.yaml"
+    compose_dest_dir: "/home/deploy/wg-stack"
+    stack_name: "wg"
+    compose_state: present
+    wireguard_config_dir: "/opt/wg-node"
+  tasks:
+    - name: WG - UFW CONFIGS
+      block:
+        - name: Create Wireguard config directory
+          file:
+            state: directory
+            path:  "{{ wireguard_config_dir }}"
+            owner: deploy
+            group: deploy
+
+        - name: Set UFW Rules (tcp)
+          ufw:
+            rule: allow 
+            port: '{{ item }}'
+            proto: tcp
+            src: '0.0.0.0/0'
+          loop:
+            - 51821
+
+        - name: Set UFW Rules (udp)
+          ufw:
+            rule: allow 
+            port: '{{ item }}'
+            proto: udp
+            src: '0.0.0.0/0'
+          loop:
+            - 51820
+      remote_user: "carlos"
+      become: true
+
+
+    - name: DEPLOYMENT
+      block:
+        - name: Create deployment directory
+          ansible.builtin.file:
+            path: "{{ compose_dest_dir }}"
+            state: directory
+            owner: deploy
+            group: deploy
+            mode: "0755"
+
+        - name: Sync project files
+          ansible.builtin.copy:
+            src: "{{ compose_src_dir }}"   # La barra final copia el contenido, no la carpeta
+            dest: "{{ compose_dest_dir }}/"
+            owner: deploy
+            group: deploy
+            mode: "0644"
+          notify: Redeploy stack            # Reinicia el stack si los ficheros cambian
+
+        - name: Get deploy user info
+          ansible.builtin.getent:
+            database: passwd
+            key: deploy 
+            fail_key: yes  # Esto hará que el playbook falle si el usuario no existe
+
+        - name: Generate .env file
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/templates/env.j2"
+            dest: "{{ compose_dest_dir }}/.env"
+            owner: deploy 
+            group: deploy 
+            mode: "0600"
+          notify: Redeploy stack
+
+        - name: Deploy Docker Compose stack
+          community.docker.docker_compose_v2:
+            project_name: "{{ stack_name }}"
+            project_src: "{{ compose_dest_dir }}"   # Directorio con el docker-compose.yml
+            state: "{{ compose_state }}"
+            pull: "always"                           # Opciones: always | missing | never | policy
+            recreate: auto                           # auto | always | never
+            remove_orphans: true                     # Elimina contenedores huérfanos
+            # files:                                 # Descomentar para múltiples compose files
+            #   - docker-compose.yml
+          register: compose_result
+
+        - name: Show stack status
+          ansible.builtin.debug:
+            msg: |
+              Stack   : {{ stack_name }}
+              Estado  : {{ compose_state }}
+              Cambios : {{ compose_result.changed }}
+              Servicios definidos: {{ compose_result.services | default([]) | join(', ') }}
+
+        - name: Verify running containers
+          community.docker.docker_compose_v2:
+            project_name: "{{ stack_name }}"
+            project_src: "{{ compose_dest_dir }}"
+            state: present
+          register: verify_result
+
+        - name: Confirm all services are healthy
+          ansible.builtin.assert:
+            that:
+              - compose_result.containers is defined
+              - compose_result.containers | length > 0
+              - compose_result.containers | map(attribute='State') | select('ne', 'running') | list | length == 0
+            fail_msg: "El despliegue no se completó correctamente"
+            success_msg: "Stack '{{ stack_name }}' desplegado correctamente"
+
+        - name: Wait 30 seconds
+          ansible.builtin.pause:
+            seconds: 30 
+      become: false
+      remote_user: "deploy"
+
+    - name: Import peer configuration file
+      fetch:
+        src: "{{ wireguard_config_dir }}/config/peer1/peer1.conf"
+        dest: "/tmp/{{ inventory_hostname }}.conf"
+        flat: yes
+      remote_user: "carlos"
+      become: true
+
+    - name: Rename imported WG file
+      shell: |
+        old_file="/tmp/{{ inventory_hostname }}.conf"
+        new_name=$(echo "{{ inventory_hostname }}" | awk -F. '{print $1"-"$2}')
+        mv "$old_file" "/tmp/${new_name}.conf"
+        nmcli connection import type wireguard file "/tmp/${new_name}.conf" 
+        rm "/tmp/${new_name}.conf"
+      delegate_to: localhost
+
+  handlers:
+    - name: Redeploy stack
+      community.docker.docker_compose_v2:
+        project_name: "{{ stack_name }}"
+        project_src: "{{ compose_dest_dir }}"
+        state: present
+        recreate: always
+        pull: "always"
+      remote_user: "deploy"

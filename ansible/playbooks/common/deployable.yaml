@@ -1,0 +1,67 @@
+---
+- name: Setup common features for EC2 Instances that recieve deployments.
+  hosts: ec2-nodes 
+  become: true
+  vars_files: 
+    - /etc/ansible/group_vars/all/vault.yaml
+  vars:
+    ansible_become_pass: "{{ security.ec2.admin_pw_unhashed }}"
+    deploy_user: "deploy"
+    ssh_key_path: "~/.ssh/id_rsa.pub"
+    timezone: "Europe/Madrid"
+
+  tasks:
+    - name: Create deploy user 
+      user:
+        name: "{{ deploy_user }}"
+        state: present
+        shell: /bin/bash
+        create_home: true
+        generate_ssh_key: yes
+
+    - name: Ensure .ssh directory exists
+      file:
+        path: "/home/{{ deploy_user }}/.ssh"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: '0700'
+
+    - name: Retrieve deploy user private key 
+      fetch:
+        src: "/home/{{ deploy_user }}/.ssh/id_rsa"
+        dest: "/etc/ansible/files/home/{{ deploy_user }}/.ssh/id_rsa_{{ inventory_hostname }}"
+        flat: true
+ 
+    - name: Retrieve deploy user public key
+      fetch:
+        src: "/home/{{ deploy_user }}/.ssh/id_rsa.pub"
+        dest: "/etc/ansible/files/home/{{ deploy_user }}/.ssh/id_rsa_{{ inventory_hostname }}.pub"
+        flat: true
+
+    - name: Delete keypair after backing them up on local machine 
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/home/{{ deploy_user }}/.ssh/id_rsa"
+        - "/home/{{ deploy_user }}/.ssh/id_rsa.pub"
+
+    - name: Add local SSH authorized key for deploy user
+      authorized_key:
+        user: "{{ deploy_user }}"
+        state: present
+        key: "{{ lookup('file', ssh_key_path) }}"
+
+    - name: Add SSH authorized key for Github Actions
+      authorized_key:
+        user: "{{ deploy_user }}"
+        state: present
+        key: "{{ lookup('file', '/etc/ansible/files/home/' + deploy_user + '/.ssh/id_rsa_' + inventory_hostname + '.pub') }}"
+
+    - name: Lock deploy user password login
+      ansible.builtin.user:
+        name: "{{ item }}"
+        password_lock: true
+      loop:
+        - "{{ deploy_user }}"

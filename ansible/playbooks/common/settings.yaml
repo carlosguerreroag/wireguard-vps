@@ -1,0 +1,215 @@
+---
+- name: Setup inital SSH configs for EC2 Instances
+  hosts: ec2-nodes 
+  become: true
+  gather_facts: false
+  ignore_errors: true
+  remote_user: root
+
+  vars_files: 
+    - /etc/ansible/group_vars/all/vault.yaml
+  vars:
+    admin_user: "carlos"
+    ansible_become_pass: "{{ security.ec2.admin_pw_unhashed }}"
+    ssh_key_path: "~/.ssh/id_rsa.pub"
+
+  pre_tasks:
+    - name: Determine which user can connect to the VPS
+      block:
+        - name: Try connecting as each potential user
+          wait_for_connection:
+            timeout: 5
+          vars:
+            ansible_user: "{{ item }}"
+          register: connection_result
+          ignore_errors: true
+          loop:
+            - "{{ admin_user | default('ansible') }}"
+            - ubuntu
+            - root
+
+        - name: Set ansible_user to the first working user
+          set_fact:
+            ansible_user: "{{ connection_result.results | selectattr('failed', 'false') | map(attribute='item') | first }}"
+
+  tasks:
+    - name: Admin user provisioning block
+      block:
+        - name: Create admin user 
+          user:
+            name: "{{ admin_user }}"
+            state: present
+            shell: /bin/bash
+            create_home: true
+            groups: sudo
+            append: yes
+            password: "{{ security.ec2.admin_pw }}"
+            password_lock: false
+
+        - name: Fix admin user home permissions 
+          file:
+            path: "/home/{{ admin_user }}"
+            state: directory
+            owner: "{{ admin_user }}"
+            group: "{{ admin_user }}"
+            mode: '0750'
+
+        - name: Ensure .ssh directory exists
+          file:
+            path: "/home/{{ admin_user }}/.ssh"
+            state: directory
+            owner: "{{ admin_user }}"
+            group: "{{ admin_user }}"
+            mode: '0700'
+
+        - name: Add local SSH Key on admin user authorized keys 
+          authorized_key:
+            user: "{{ admin_user }}"
+            state: present
+            key: "{{ lookup('file', ssh_key_path) }}"
+
+    - name: Skip message
+      debug:
+        msg: "[!] Admin user configured. Running as {{ ansible_user }}."
+  
+- name: Setup inital SSH configs for EC2 Instances PT2
+  hosts: ec2-nodes 
+  become: true
+  vars_files: 
+    - /etc/ansible/group_vars/all/vault.yaml
+  vars:
+    admin_user: "carlos"
+    ansible_become_pass: "{{ security.ec2.admin_pw_unhashed }}"
+  pre_tasks:
+    - name: Check if we can connect as the admin_user (carlos)
+      wait_for_connection:
+        timeout: 5
+      vars:
+        ansible_user: "{{ admin_user }}"
+      register: carlos_login
+      ignore_errors: true
+
+    - name: Set ansible_user to admin_user if successful
+      set_fact:
+        ansible_user: "{{ admin_user }}"
+      when: not carlos_login.failed
+
+    - name: Fallback to ubuntu user if admin_user failed
+      set_fact:
+        ansible_user: "ubuntu"
+      when: carlos_login.failed
+  tasks:
+    - name: First-login configs pt2 (ubuntu user)
+      block:
+        - name: Kill all processes of user ubuntu
+          ansible.builtin.shell: "pkill -u ubuntu"
+          ignore_errors: true
+
+        - name: Remove user Ubuntu
+          shell: sudo deluser --remove-home ubuntu
+      when: ansible_user == "ubuntu"
+
+      rescue:
+        - name: First-login fallback pt2 (admin user) 
+          command: |
+            echo -e "[!] Admin user already configured"
+
+- name: Setup common features and security measures for EC2 Instances 
+  hosts: ec2-nodes 
+  become: true
+  vars_files: 
+    - /etc/ansible/group_vars/all/vault.yaml
+  vars:
+    ansible_become_pass: "{{ security.ec2.admin_pw_unhashed }}"
+    ssh_key_path: "~/.ssh/id_rsa.pub"
+    timezone: "Europe/Madrid"
+
+  tasks:
+    - name: Set up timezone 
+      timezone:
+        name: "{{ timezone }}"
+
+    - name: Set Hostname 
+      hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Update the system
+      ansible.builtin.apt:
+        update_cache: yes
+        upgrade: dist
+      when: ansible_uptime_seconds < 1800
+      register: upgrade_output
+
+    - name: Reboot the instance
+      ansible.builtin.reboot:
+        msg: "Dist upgraded, rebooting..."
+        connect_timeout: 10
+        reboot_timeout: 180
+        pre_reboot_delay: 0
+        post_reboot_delay: 15
+        test_command: whoami
+      when: upgrade_output.changed
+
+    - name: Install basic packages
+      apt:
+        name:
+          - curl
+          - vim
+          - ufw
+          - fail2ban
+        state: present
+
+    - name: Install "awscli" with option --classic
+      community.general.snap:
+        name: aws-cli
+        classic: true
+
+    - name: Set UFW Rules (tcp)
+      ufw:
+        rule: allow
+        port: '{{ item }}'
+        proto: tcp
+        src: '0.0.0.0/0'
+      loop:
+        - 22
+
+    - name: SSH Hardening via sshd_config
+      copy:
+        src: "{{ playbook_dir }}/../../files/etc/ssh/sshd_config"
+        dest: /etc/ssh/sshd_config
+        mode: 0644
+        owner: root
+        group: root
+
+    - name: Setup SSH jail on fail2ban
+      copy:
+        src: "{{ playbook_dir }}/../../files/etc/fail2ban/jail.local"
+        dest: /etc/fail2ban/jail.local
+        mode: 0644
+        owner: root
+        group: root
+
+    - name: Enable and start fail2ban 
+      service:
+        name: fail2ban
+        state: restarted
+        enabled: yes
+
+    - name: Enable UFW
+      ufw:
+        state: enabled
+        policy: deny
+      notify: Restart SSH
+
+    - name: Lock root user password login
+      ansible.builtin.user:
+        name: "{{ item }}"
+        password_lock: true
+      loop:
+        - "root"
+
+  handlers:
+    - name: Restart SSH
+      service:
+        name: ssh
+        state: restarted
